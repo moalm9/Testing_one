@@ -16,7 +16,11 @@ import android.view.HapticFeedbackConstants
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
+import android.widget.EditText
 import android.widget.FrameLayout
+import android.widget.ScrollView
+import android.content.Intent
+import android.text.InputType
 import android.widget.LinearLayout
 import android.widget.SeekBar
 import android.widget.TextView
@@ -24,6 +28,7 @@ import android.widget.Toast
 import android.content.res.ColorStateList
 
 class MainActivity : Activity() {
+    companion object { const val ACTION_TOGGLE = "com.example.flashlight.TOGGLE" }
     private val BG = Color.parseColor("#16161D")
     private val CARD = Color.parseColor("#262631")
     private val ACCENT = Color.parseColor("#FFC107")
@@ -32,7 +37,7 @@ class MainActivity : Activity() {
     private var camId: String? = null
     private var maxStrength = 1
     private var level = 1
-    private var mode = 0            // 0 ثابت، 1 وميض، 2 SOS
+    private var mode = 0            // 0 ثابت، 1 وميض، 2 SOS، 3 مورس
     private var speedProgress = 6
     private var timerIdx = 0
     private val timerOptions = intArrayOf(0, 5, 10, 30, 60)
@@ -46,7 +51,15 @@ class MainActivity : Activity() {
     private lateinit var brightnessRow: LinearLayout
     private lateinit var speedRow: LinearLayout
     private lateinit var timerBtn: TextView
-    private lateinit var overlay: View
+    private lateinit var overlay: FrameLayout
+    private lateinit var colorView: View
+    private lateinit var morseInput: EditText
+    private lateinit var autoBtn: TextView
+    private var morse: List<Pair<Boolean, Long>> = emptyList()
+    private var pendingToggle = false
+    private var colorIdx = 0
+    private val screenColors = intArrayOf(Color.WHITE, Color.parseColor("#FFE9A8"), Color.parseColor("#FF1A1A"),
+        Color.parseColor("#1AFF4D"), Color.parseColor("#2E7DFF"))
     private val prefs by lazy { getSharedPreferences("flash", MODE_PRIVATE) }
 
     private val sos: List<Pair<Boolean, Long>> by lazy {
@@ -66,7 +79,8 @@ class MainActivity : Activity() {
                 setTorch(phase)
                 handler.postDelayed(this, speedMs())
             } else {
-                val s = sos[step % sos.size]; step++
+                val pat = if (mode == 2) sos else morse
+                val s = pat[step % pat.size]; step++
                 setTorch(s.first)
                 handler.postDelayed(this, s.second)
             }
@@ -76,9 +90,43 @@ class MainActivity : Activity() {
 
     private val torchCb = object : CameraManager.TorchCallback() {
         override fun onTorchModeChanged(cameraId: String, enabled: Boolean) {
-            if (cameraId != camId || loopActive) return
+            if (cameraId != camId) return
+            if (pendingToggle) {
+                pendingToggle = false
+                handler.post { running = enabled; toggle() }
+                return
+            }
+            if (loopActive) return
             if (enabled != running) { running = enabled; handler.post { updateUi() } }
         }
+    }
+
+    private val morseTable = mapOf(
+        'A' to ".-", 'B' to "-...", 'C' to "-.-.", 'D' to "-..", 'E' to ".", 'F' to "..-.", 'G' to "--.",
+        'H' to "....", 'I' to "..", 'J' to ".---", 'K' to "-.-", 'L' to ".-..", 'M' to "--", 'N' to "-.",
+        'O' to "---", 'P' to ".--.", 'Q' to "--.-", 'R' to ".-.", 'S' to "...", 'T' to "-", 'U' to "..-",
+        'V' to "...-", 'W' to ".--", 'X' to "-..-", 'Y' to "-.--", 'Z' to "--..",
+        '0' to "-----", '1' to ".----", '2' to "..---", '3' to "...--", '4' to "....-",
+        '5' to ".....", '6' to "-....", '7' to "--...", '8' to "---..", '9' to "----.")
+
+    private fun buildMorse(text: String): List<Pair<Boolean, Long>> {
+        val u = 200L
+        val out = ArrayList<Pair<Boolean, Long>>()
+        for (word in text.uppercase().trim().split(Regex("\\s+"))) {
+            var any = false
+            for (ch in word) {
+                val code = morseTable[ch] ?: continue
+                any = true
+                for (sym in code) {
+                    out.add(true to if (sym == '.') u else 3 * u)
+                    out.add(false to u)
+                }
+                out.add(false to 2 * u)
+            }
+            if (any) out.add(false to 4 * u)
+        }
+        if (out.isNotEmpty()) out.add(false to 3 * u)
+        return out
     }
 
     private fun speedMs(): Long = (1000 - speedProgress * 100).toLong()
@@ -100,8 +148,20 @@ class MainActivity : Activity() {
         speedProgress = prefs.getInt("speed", 6)
         timerIdx = prefs.getInt("timer", 0)
         buildUi()
+        if (intent?.action == ACTION_TOGGLE) pendingToggle = true
         cm.registerTorchCallback(torchCb, handler)
         updateUi()
+        if (intent?.action != ACTION_TOGGLE && prefs.getBoolean("auto", false)) startTorch()
+    }
+
+    override fun onNewIntent(intent: Intent?) {
+        super.onNewIntent(intent)
+        if (intent?.action == ACTION_TOGGLE) {
+            pendingToggle = true
+            // يُعاد تسجيل المستمع ليصلنا الوضع الحالي فورًا
+            try { cm.unregisterTorchCallback(torchCb) } catch (_: Exception) {}
+            cm.registerTorchCallback(torchCb, handler)
+        }
     }
 
     private fun roundBg(color: Int, radius: Int = 16) = GradientDrawable().apply {
@@ -141,7 +201,7 @@ class MainActivity : Activity() {
         col.addView(statusTv, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(20) })
 
         val modes = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        val names = listOf("ثابت", "وميض", "SOS")
+        val names = listOf("ثابت", "وميض", "SOS", "مورس")
         modeBtns = names.mapIndexed { i, n ->
             label(n, 16f).apply {
                 setPadding(0, dp(12), 0, dp(12))
@@ -191,6 +251,16 @@ class MainActivity : Activity() {
         }
         col.addView(speedRow, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(14) })
 
+        morseInput = EditText(this).apply {
+            hint = "اكتب كلمة بالإنجليزية (مثال: HELP)"
+            setHintTextColor(Color.GRAY); setTextColor(Color.WHITE)
+            background = roundBg(CARD); setPadding(dp(16), dp(12), dp(16), dp(12))
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_CHARACTERS
+            setText(prefs.getString("morse", "SOS"))
+            gravity = Gravity.CENTER
+        }
+        col.addView(morseInput, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(14) })
+
         timerBtn = label("", 16f).apply {
             background = roundBg(CARD); setPadding(0, dp(14), 0, dp(14))
             setOnClickListener {
@@ -210,12 +280,34 @@ class MainActivity : Activity() {
         }
         col.addView(screenBtn, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(10) })
 
-        root.addView(col, FrameLayout.LayoutParams(-1, -1))
-
-        overlay = label("اضغط للإغلاق", 18f, Color.GRAY).apply {
-            setBackgroundColor(Color.WHITE); visibility = View.GONE
-            setOnClickListener { showScreenLight(false) }
+        autoBtn = label("", 16f).apply {
+            background = roundBg(CARD); setPadding(0, dp(14), 0, dp(14))
+            setOnClickListener {
+                prefs.edit().putBoolean("auto", !prefs.getBoolean("auto", false)).apply(); updateUi()
+            }
         }
+        col.addView(autoBtn, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(10) })
+
+        val scroll = ScrollView(this).apply { isFillViewport = true; addView(col, ViewGroup.LayoutParams(-1, -2)) }
+        root.addView(scroll, FrameLayout.LayoutParams(-1, -1))
+
+        overlay = FrameLayout(this).apply { visibility = View.GONE }
+        colorView = View(this).apply {
+            setBackgroundColor(screenColors[0])
+            setOnClickListener {
+                colorIdx = (colorIdx + 1) % screenColors.size
+                setBackgroundColor(screenColors[colorIdx])
+            }
+        }
+        overlay.addView(colorView, FrameLayout.LayoutParams(-1, -1))
+        overlay.addView(label("✕", 28f, Color.DKGRAY).apply {
+            background = roundBg(Color.parseColor("#55FFFFFF"), 24)
+            setOnClickListener { showScreenLight(false) }
+        }, FrameLayout.LayoutParams(dp(48), dp(48), Gravity.TOP or Gravity.END).apply {
+            topMargin = dp(40); marginEnd = dp(16)
+        })
+        overlay.addView(label("اضغط لتغيير اللون", 14f, Color.DKGRAY),
+            FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM).apply { bottomMargin = dp(40) })
         root.addView(overlay, FrameLayout.LayoutParams(-1, -1))
         setContentView(root, ViewGroup.LayoutParams(-1, -1))
     }
@@ -237,6 +329,14 @@ class MainActivity : Activity() {
     private fun startTorch() {
         if (camId == null) { Toast.makeText(this, "لا توجد فلاشة في هذا الجهاز", Toast.LENGTH_SHORT).show(); return }
         handler.removeCallbacksAndMessages(null)
+        if (mode == 3) {
+            val txt = morseInput.text.toString()
+            prefs.edit().putString("morse", txt).apply()
+            morse = buildMorse(txt)
+            if (morse.isEmpty()) {
+                Toast.makeText(this, "اكتب حروفًا إنجليزية أو أرقامًا", Toast.LENGTH_SHORT).show(); return
+            }
+        }
         running = true
         step = 0; phase = false
         if (mode == 0) { loopActive = false; setTorch(true) }
@@ -284,6 +384,8 @@ class MainActivity : Activity() {
         brightnessRow.visibility =
             if (mode == 0 && Build.VERSION.SDK_INT >= 33 && maxStrength > 1) View.VISIBLE else View.GONE
         speedRow.visibility = if (mode == 1) View.VISIBLE else View.GONE
+        morseInput.visibility = if (mode == 3) View.VISIBLE else View.GONE
+        autoBtn.text = "⚡ تشغيل تلقائي عند فتح التطبيق: " + if (prefs.getBoolean("auto", false)) "نعم" else "لا"
         val t = timerOptions[timerIdx]
         timerBtn.text = "⏱ إيقاف تلقائي: " + if (t == 0) "بدون" else "$t دقيقة"
     }
